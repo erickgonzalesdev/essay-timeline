@@ -35,6 +35,30 @@ pnpm test         # Vitest unit + API integration tests
 pnpm build        # typecheck + Vite production build
 ```
 
+### NixOS
+
+NixOS cannot execute the generic dynamically-linked binaries that pnpm
+(normally) downloads for its `packageManager` pin and that Remotion ships for
+Chrome/FFmpeg. Two affordances are included:
+
+- `pnpm-workspace.yaml` sets `pmOnFail: ignore`, so `pnpm install` and
+  `pnpm dev` work in your normal shell using the nixpkgs-provided pnpm instead
+  of downloading pnpm's own binary.
+- `flake.nix` / `shell.nix` provide a `buildFHSEnv` dev shell with Node 22,
+  pnpm and the libraries Chromium/Remotion's shipped binaries need. Use it for
+  `pnpm studio` and `pnpm render` (or for everything):
+
+```sh
+nix develop       # or: nix-shell
+pnpm install
+pnpm dev
+pnpm render
+```
+
+Remotion downloads its own Chrome Headless Shell on first render into
+`node_modules/.remotion/`; inside the FHS shell it runs normally. If your
+system already sets `programs.nix-ld.enable = true`, the plain shell works too.
+
 ## Core loop
 
 1. **Edit** a segment in the editor. Edits autosave to `data/project.json`

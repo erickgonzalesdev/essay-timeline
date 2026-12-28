@@ -4,3 +4,5 @@ out
 .DS_Store
 *.tmp
 .vite
+.direnv
+result

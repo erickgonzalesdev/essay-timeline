@@ -1,5 +1,10 @@
 packages:
   - '.'
 
+# Use whatever pnpm is already installed (e.g. NixOS/nixpkgs) instead of
+# downloading pnpm's generic binary via the packageManager field. Remotion
+# setups on NixOS should run inside the FHS dev shell from ./flake.nix.
+pmOnFail: ignore
+
 allowBuilds:
   esbuild: true
