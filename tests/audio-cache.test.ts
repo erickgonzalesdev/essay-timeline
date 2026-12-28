@@ -84,6 +84,7 @@ describe('dirty detection', () => {
         id: 'p',
         title: 'P',
         fps: 30,
+        clips: [],
         segments: [
           { id: 'a', text: 'one' },
           { id: 'b', text: 'two', audioPath: audioPathFor('two', 'fake-voice', provider), duration: 1 },

@@ -1,8 +1,14 @@
+import type { PlayerRef } from '@remotion/player';
 import { useCallback, useEffect, useMemo, useRef, useState, type FC } from 'react';
-import { api, type ConfigView } from './api';
+import { buildTimeline } from '../shared/timeline';
+import type { Project, VisualClip } from '../shared/types';
+import { api, type ConfigView, type ProjectView } from './api';
+import { Inspector } from './Inspector';
+import { DEFAULT_IMAGE_DURATION, probeVideoDuration } from './media';
 import { PreviewPanel } from './PreviewPanel';
 import { SegmentCard } from './SegmentCard';
-import type { Project } from '../shared/types';
+import { Timeline } from './Timeline';
+import type { ClipPatch, Selection } from './types';
 
 type PendingEdit = {
   text: string;
@@ -10,9 +16,18 @@ type PendingEdit = {
 };
 
 const AUTOSAVE_DELAY_MS = 500;
+const MAX_CLIP_SECONDS = 86_400;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function roundSeconds(value: number): number {
+  return Math.round(value * 1000) / 1000;
 }
 
 export const App: FC = () => {
@@ -27,6 +42,11 @@ export const App: FC = () => {
   const [bulkGenerating, setBulkGenerating] = useState(false);
   const [generatingIds, setGeneratingIds] = useState<ReadonlySet<string>>(new Set());
   const [mutating, setMutating] = useState(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [uploadTrack, setUploadTrack] = useState(0);
+
+  const playerRef = useRef<PlayerRef | null>(null);
 
   // Debounced text autosave: pending timers, in-flight PATCH ids and a serial
   // queue so a later edit can never be overwritten by an earlier response.
@@ -36,6 +56,12 @@ export const App: FC = () => {
   const savingCounter = useRef(0);
 
   const locked = bulkGenerating || generatingIds.size > 0 || mutating;
+  const timeline = useMemo(() => (project ? buildTimeline(project) : null), [project]);
+
+  const applyView = useCallback((view: ProjectView) => {
+    setProject(view.project);
+    setDirtyIds(new Set(view.dirtyIds));
+  }, []);
 
   const load = useCallback(async () => {
     setLoadError(null);
@@ -45,7 +71,9 @@ export const App: FC = () => {
       setProject(nextView.project);
       setDirtyIds(new Set(nextView.dirtyIds));
       setTitleDraft(nextView.project.title);
-      setStatus(`Loaded ${nextView.project.segments.length} segments · provider ${nextConfig.provider}`);
+      setStatus(
+        `Loaded ${nextView.project.segments.length} segments · ${nextView.project.clips.length} clips · provider ${nextConfig.provider}`,
+      );
     } catch (error) {
       setLoadError(errorMessage(error));
     }
@@ -61,6 +89,61 @@ export const App: FC = () => {
       for (const entry of pending.values()) window.clearTimeout(entry.timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!timeline) return;
+    const max = Math.max(0, timeline.totalFrames - 1);
+    if (currentFrame > max) {
+      setCurrentFrame(max);
+      playerRef.current?.seekTo(max);
+    }
+  }, [timeline, currentFrame]);
+
+  useEffect(() => {
+    if (!project || !selection) return;
+    if (selection.type === 'segment') {
+      if (!project.segments.some((segment) => segment.id === selection.id)) setSelection(null);
+      return;
+    }
+    if (!project.clips.some((clip) => clip.id === selection.id)) setSelection(null);
+  }, [project, selection]);
+
+  useEffect(() => {
+    if (!selection || selection.type !== 'segment') return;
+    const cards = document.querySelectorAll<HTMLElement>('[data-segment-id]');
+    const card = Array.from(cards).find((item) => item.dataset.segmentId === selection.id);
+    card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [selection]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' || event.repeat) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        target.closest(
+          'input, textarea, select, button, a, [contenteditable="true"], [role="button"]',
+        )
+      ) {
+        return;
+      }
+      const player = playerRef.current;
+      if (!player || !timeline) return;
+      event.preventDefault();
+      if (player.isPlaying()) {
+        player.pause();
+        return;
+      }
+      if (player.getCurrentFrame() >= timeline.totalFrames - 1) {
+        player.seekTo(0);
+        setCurrentFrame(0);
+      }
+      player.play();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [timeline]);
 
   const runSegmentPatch = useCallback(
     (id: string, patch: { text?: string; voiceId?: string }): Promise<void> => {
@@ -157,6 +240,7 @@ export const App: FC = () => {
 
   const handleVoiceChange = useCallback(
     (id: string, voiceId: string) => {
+      if (locked) return;
       setProject((current) =>
         current
           ? {
@@ -177,7 +261,7 @@ export const App: FC = () => {
         setActionError(errorMessage(error));
       });
     },
-    [runSegmentPatch],
+    [locked, runSegmentPatch],
   );
 
   /** Persist all debounced text edits and wait for the whole save queue. */
@@ -207,8 +291,7 @@ export const App: FC = () => {
       try {
         await flushPendingEdits();
         const response = await api.generateSpeech(ids ? { ids } : {});
-        setProject(response.project);
-        setDirtyIds(new Set(response.dirtyIds));
+        applyView(response);
 
         const generated = response.results.filter((result) => result.status === 'generated').length;
         const cached = response.results.filter((result) => result.status === 'cached').length;
@@ -236,7 +319,7 @@ export const App: FC = () => {
         setGeneratingIds(new Set());
       }
     },
-    [flushPendingEdits, project],
+    [applyView, flushPendingEdits, project],
   );
 
   const handleAdd = useCallback(
@@ -247,8 +330,8 @@ export const App: FC = () => {
       try {
         await flushPendingEdits();
         const response = await api.addSegment({ text: '', afterId });
-        setProject(response.project);
-        setDirtyIds(new Set(response.dirtyIds));
+        applyView(response);
+        setSelection({ type: 'segment', id: response.segment.id });
         setStatus('Segment added. Write some text, then generate speech.');
       } catch (error) {
         setActionError(errorMessage(error));
@@ -256,7 +339,7 @@ export const App: FC = () => {
         setMutating(false);
       }
     },
-    [flushPendingEdits, locked],
+    [applyView, flushPendingEdits, locked],
   );
 
   const handleDelete = useCallback(
@@ -269,8 +352,10 @@ export const App: FC = () => {
       try {
         await flushPendingEdits();
         const response = await api.deleteSegment(id);
-        setProject(response.project);
-        setDirtyIds(new Set(response.dirtyIds));
+        applyView(response);
+        setSelection((current) =>
+          current?.type === 'segment' && current.id === id ? null : current,
+        );
         setStatus('Segment deleted.');
       } catch (error) {
         setActionError(errorMessage(error));
@@ -278,7 +363,7 @@ export const App: FC = () => {
         setMutating(false);
       }
     },
-    [flushPendingEdits, locked, project],
+    [applyView, flushPendingEdits, locked, project],
   );
 
   const handleMove = useCallback(
@@ -289,8 +374,7 @@ export const App: FC = () => {
       try {
         await flushPendingEdits();
         const response = await api.moveSegment(id, direction);
-        setProject(response.project);
-        setDirtyIds(new Set(response.dirtyIds));
+        applyView(response);
         setStatus('Segment order updated — timeline recalculated.');
       } catch (error) {
         setActionError(errorMessage(error));
@@ -298,7 +382,7 @@ export const App: FC = () => {
         setMutating(false);
       }
     },
-    [flushPendingEdits, locked],
+    [applyView, flushPendingEdits, locked],
   );
 
   const commitTitle = useCallback(async () => {
@@ -317,8 +401,7 @@ export const App: FC = () => {
     try {
       await flushPendingEdits();
       const response = await api.updateProject({ title: trimmed });
-      setProject(response.project);
-      setDirtyIds(new Set(response.dirtyIds));
+      applyView(response);
       setTitleDraft(response.project.title);
       setStatus('Title saved.');
     } catch (error) {
@@ -327,7 +410,7 @@ export const App: FC = () => {
     } finally {
       setMutating(false);
     }
-  }, [flushPendingEdits, locked, project, titleDraft]);
+  }, [applyView, flushPendingEdits, locked, project, titleDraft]);
 
   const handleFpsChange = useCallback(
     async (fps: number) => {
@@ -337,8 +420,7 @@ export const App: FC = () => {
       try {
         await flushPendingEdits();
         const response = await api.updateProject({ fps });
-        setProject(response.project);
-        setDirtyIds(new Set(response.dirtyIds));
+        applyView(response);
         setStatus(`Project fps set to ${response.project.fps} — timeline frames recalculated.`);
       } catch (error) {
         setActionError(errorMessage(error));
@@ -346,7 +428,7 @@ export const App: FC = () => {
         setMutating(false);
       }
     },
-    [flushPendingEdits, locked],
+    [applyView, flushPendingEdits, locked],
   );
 
   const handleReload = useCallback(async () => {
@@ -362,6 +444,144 @@ export const App: FC = () => {
       setMutating(false);
     }
   }, [flushPendingEdits, load, locked]);
+
+  const handleSelect = useCallback((next: Selection) => {
+    setSelection((current) => {
+      if (current && current.type === next.type && current.id === next.id) return current;
+      return next;
+    });
+  }, []);
+
+  const handleSeek = useCallback(
+    (frame: number) => {
+      if (!timeline) return;
+      const max = Math.max(0, timeline.totalFrames - 1);
+      const next = clampNumber(Math.round(frame), 0, max);
+      setCurrentFrame(next);
+      playerRef.current?.seekTo(next);
+    },
+    [timeline],
+  );
+
+  const handleFrameChange = useCallback(
+    (frame: number) => {
+      if (!timeline) return;
+      const max = Math.max(0, timeline.totalFrames - 1);
+      setCurrentFrame(clampNumber(frame, 0, max));
+    },
+    [timeline],
+  );
+
+  const handleUpdateClip = useCallback(
+    async (id: string, patch: ClipPatch) => {
+      if (locked) return;
+      setMutating(true);
+      setActionError(null);
+      try {
+        await flushPendingEdits();
+        const response = await api.updateClip(id, patch);
+        applyView(response);
+        setStatus('Clip updated.');
+      } catch (error) {
+        setActionError(errorMessage(error));
+        setStatus('Clip update failed.');
+      } finally {
+        setMutating(false);
+      }
+    },
+    [applyView, flushPendingEdits, locked],
+  );
+
+  const handleDeleteClip = useCallback(
+    async (id: string) => {
+      if (locked) return;
+      setMutating(true);
+      setActionError(null);
+      try {
+        await flushPendingEdits();
+        const response = await api.deleteClip(id);
+        applyView(response);
+        setSelection((current) =>
+          current?.type === 'clip' && current.id === id ? null : current,
+        );
+        setStatus('Clip removed from timeline.');
+      } catch (error) {
+        setActionError(errorMessage(error));
+      } finally {
+        setMutating(false);
+      }
+    },
+    [applyView, flushPendingEdits, locked],
+  );
+
+  const handleUploadFiles = useCallback(
+    async (files: File[], options?: { startSeconds?: number; track?: number }) => {
+      if (locked || !timeline || files.length === 0) return;
+      setMutating(true);
+      setActionError(null);
+
+      const track = options?.track === 0 || options?.track === 1 ? options.track : uploadTrack;
+      const trackNumber = track === 1 ? 1 : 0;
+      let cursor = options?.startSeconds ?? currentFrame / timeline.fps;
+      let added = 0;
+      let lastClip: VisualClip | null = null;
+      const warnings: string[] = [];
+
+      try {
+        await flushPendingEdits();
+        for (const file of files) {
+          setStatus(`Uploading ${file.name}…`);
+          const { media } = await api.uploadMedia(file);
+
+          let duration = DEFAULT_IMAGE_DURATION;
+          if (media.kind === 'video') {
+            const probed = await probeVideoDuration(file);
+            if (probed !== null && Number.isFinite(probed) && probed > 0) {
+              duration = probed;
+            } else {
+              warnings.push(
+                `Could not read duration for ${file.name}; using ${DEFAULT_IMAGE_DURATION}s.`,
+              );
+            }
+          }
+
+          const start = clampNumber(roundSeconds(cursor), 0, MAX_CLIP_SECONDS);
+          const safeDuration = clampNumber(roundSeconds(duration), 0.2, MAX_CLIP_SECONDS);
+          const response = await api.addClip({
+            kind: media.kind,
+            name: media.name,
+            src: media.src,
+            start,
+            duration: safeDuration,
+            sourceStart: 0,
+            track: trackNumber,
+            fit: 'cover',
+            muted: true,
+            volume: 1,
+          });
+          applyView(response);
+          lastClip = response.clip;
+          added += 1;
+          cursor = start + safeDuration;
+        }
+
+        if (lastClip) {
+          setSelection({ type: 'clip', id: lastClip.id });
+          setStatus(
+            `Added ${added} clip${added === 1 ? '' : 's'} to V${trackNumber === 1 ? '2' : '1'}${
+              warnings.length > 0 ? ` — ${warnings.join(' ')}` : '.'
+            }`,
+          );
+        }
+      } catch (error) {
+        setActionError(errorMessage(error));
+        setStatus(added > 0 ? `Upload stopped after ${added} clip(s).` : 'Media upload failed.');
+      } finally {
+        setMutating(false);
+      }
+    },
+    [applyView, currentFrame, flushPendingEdits, locked, timeline, uploadTrack],
+  );
 
   const dirtyCount = useMemo(() => {
     if (!project) return 0;
@@ -383,12 +603,22 @@ export const App: FC = () => {
       );
     }
 
-    if (!config || !project) {
+    if (!config || !project || !timeline) {
       return <div className="fatal">Loading project…</div>;
     }
 
     const studioUrl = `${window.location.protocol}//${window.location.hostname}:3000`;
     const fpsOptions = Array.from(new Set([24, 30, 60, project.fps])).sort((a, b) => a - b);
+    const selectedSegment =
+      selection?.type === 'segment'
+        ? project.segments.find((segment) => segment.id === selection.id)
+        : undefined;
+    const selectedGenerating = selectedSegment
+      ? generatingIds.has(selectedSegment.id) ||
+        (bulkGenerating &&
+          dirtyIds.has(selectedSegment.id) &&
+          selectedSegment.text.trim().length > 0)
+      : false;
 
     return (
       <>
@@ -446,8 +676,8 @@ export const App: FC = () => {
         )}
 
         <main className="workspace">
-          <section className="editor-pane" aria-label="Essay segments">
-            <div className="pane-toolbar">
+          <section className="script-pane" aria-label="Essay script">
+            <div className="pane-header">
               <div className="pane-summary">
                 <strong>{project.segments.length}</strong> segment
                 {project.segments.length === 1 ? '' : 's'} · <strong>{dirtyIds.size}</strong> dirty
@@ -458,7 +688,7 @@ export const App: FC = () => {
                 disabled={locked || dirtyCount === 0}
                 onClick={() => void handleGenerate()}
               >
-                {bulkGenerating ? 'Generating…' : `Generate all dirty (${dirtyCount})`}
+                {bulkGenerating ? 'Generating…' : `Generate dirty (${dirtyCount})`}
               </button>
             </div>
 
@@ -483,6 +713,8 @@ export const App: FC = () => {
                     dirty={dirty}
                     generating={generating}
                     locked={locked}
+                    selected={selection?.type === 'segment' && selection.id === segment.id}
+                    onSelect={() => handleSelect({ type: 'segment', id: segment.id })}
                     onTextChange={handleTextChange}
                     onTextBlur={handleTextBlur}
                     onVoiceChange={handleVoiceChange}
@@ -504,15 +736,55 @@ export const App: FC = () => {
             </div>
           </section>
 
-          <aside className="preview-pane" aria-label="Preview">
-            <PreviewPanel project={project} dirtyIds={dirtyIds} />
+          <section className="stage-pane" aria-label="Preview">
+            <PreviewPanel
+              project={project}
+              timeline={timeline}
+              currentFrame={currentFrame}
+              onFrameChange={handleFrameChange}
+              playerRef={playerRef}
+            />
+          </section>
+
+          <aside className="inspector-pane" aria-label="Inspector">
+            <Inspector
+              project={project}
+              timeline={timeline}
+              config={config}
+              selection={selection}
+              dirtyIds={dirtyIds}
+              locked={locked}
+              generating={selectedGenerating}
+              onUpdateClip={handleUpdateClip}
+              onDeleteClip={(id) => void handleDeleteClip(id)}
+              onVoiceChange={handleVoiceChange}
+              onGenerateSegment={(id) => void handleGenerate([id])}
+              onDeleteSegment={(id) => void handleDelete(id)}
+              onSeek={handleSeek}
+            />
           </aside>
         </main>
+
+        <Timeline
+          timeline={timeline}
+          selection={selection}
+          currentFrame={currentFrame}
+          dirtyIds={dirtyIds}
+          locked={locked}
+          uploadTrack={uploadTrack}
+          onUploadTrackChange={setUploadTrack}
+          onSelect={handleSelect}
+          onSeek={handleSeek}
+          onUpdateClip={handleUpdateClip}
+          onUploadFiles={handleUploadFiles}
+        />
 
         <footer className="statusbar">
           <span className="status-message">{status}</span>
           <span>
-            {saving ? 'Saving…' : `${dirtyIds.size} dirty · ${project.segments.length} segments`}
+            {saving
+              ? 'Saving…'
+              : `${dirtyIds.size} dirty · ${project.segments.length} segments · ${project.clips.length} clips · ${timeline.totalFrames} frames`}
           </span>
         </footer>
       </>

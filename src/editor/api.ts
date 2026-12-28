@@ -1,4 +1,4 @@
-import type { Project, Segment } from '../shared/types';
+import type { Project, Segment, VisualClip } from '../shared/types';
 
 export type VoiceOption = {
   id: string;
@@ -31,11 +31,7 @@ export type SpeechResponse = ProjectView & {
   results: SpeechResult[];
 };
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (init?.body) headers.set('Content-Type', 'application/json');
-
-  const response = await fetch(url, { ...init, headers });
+async function parseResponse<T>(response: Response): Promise<T> {
   const text = await response.text();
   let body: unknown;
   if (text) {
@@ -59,6 +55,37 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
   return body as T;
 }
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const response = await fetch(url, { ...init, headers });
+  return parseResponse<T>(response);
+}
+
+export type MediaKind = 'video' | 'image';
+
+export type MediaUpload = {
+  name: string;
+  src: string;
+  kind: MediaKind;
+  size: number;
+};
+
+export type ClipInput = {
+  kind: MediaKind;
+  name: string;
+  src: string;
+  start: number;
+  duration: number;
+  sourceStart?: number;
+  track?: number;
+  fit?: 'cover' | 'contain';
+  muted?: boolean;
+  volume?: number;
+};
+
+export type ClipPatchInput = Partial<Omit<ClipInput, 'kind' | 'src'>>;
 
 export const api = {
   getConfig: () => request<ConfigView>('/api/config'),
@@ -84,9 +111,36 @@ export const api = {
     }),
   generateSpeech: (input: { ids?: string[]; force?: boolean } = {}) =>
     request<SpeechResponse>('/api/speech', { method: 'POST', body: JSON.stringify(input) }),
+  uploadMedia: async (file: File): Promise<{ media: MediaUpload }> => {
+    const headers = new Headers();
+    headers.set('Content-Type', file.type || 'application/octet-stream');
+    const response = await fetch(`/api/media?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers,
+      body: file,
+    });
+    return parseResponse<{ media: MediaUpload }>(response);
+  },
+  addClip: (input: ClipInput) =>
+    request<ProjectView & { clip: VisualClip }>('/api/clips', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateClip: (id: string, patch: ClipPatchInput) =>
+    request<ProjectView>(`/api/clips/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteClip: (id: string) =>
+    request<ProjectView>(`/api/clips/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
 /** Public audio URL for browser playback (Vite serves public/ at the root). */
 export function audioUrl(audioPath: string): string {
   return `/${audioPath.replace(/^\/+/, '')}`;
+}
+
+/** Public URL for uploaded media clips. */
+export function mediaUrl(src: string): string {
+  return `/${src.replace(/^\/+/, '')}`;
 }

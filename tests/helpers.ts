@@ -67,6 +67,7 @@ export function sampleProject(): Project {
     id: 'test-essay',
     title: 'Test Essay',
     fps: 30,
+    clips: [],
     segments: [
       { id: 'seg-1', text: 'First segment.', voiceId: 'fake-voice' },
       { id: 'seg-2', text: 'Second segment has a few more words in it.', voiceId: 'fake-voice' },

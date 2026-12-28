@@ -1,12 +1,209 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, open, rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Project, Segment } from '../src/shared/types.ts';
+import path from 'node:path';
+import type { Project, Segment, VisualClip } from '../src/shared/types.ts';
 import { getDirtyIds } from './audio-cache.ts';
 import { HttpError } from './http-error.ts';
 import { generateSpeech, type SpeechRuntime } from './speech-service.ts';
 
 const MAX_BODY_BYTES = 1_000_000;
 const MAX_TEXT_LENGTH = 20_000;
+const MAX_UPLOAD_BYTES = 300 * 1024 * 1024;
+const MAX_CLIP_SECONDS = 86_400;
+const MEDIA_SRC_PATTERN = /^media\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+type ClipPatchInput = Partial<
+  Pick<
+    VisualClip,
+    'name' | 'start' | 'duration' | 'sourceStart' | 'track' | 'fit' | 'muted' | 'volume'
+  >
+>;
+
+const VIDEO_MIME_EXTENSIONS: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/ogg': 'ogv',
+};
+const IMAGE_MIME_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/svg+xml': 'svg',
+};
+const VIDEO_EXTENSIONS: Record<string, string> = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  ogv: 'video/ogg',
+};
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+};
+
+function requireNumber(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new HttpError(400, `${field} must be a finite number`);
+  }
+  if (value < min || value > max) {
+    throw new HttpError(400, `${field} must be between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function requireBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') throw new HttpError(400, `${field} must be a boolean`);
+  return value;
+}
+
+function readClipName(value: unknown): string {
+  const name = requireString(value, 'name').trim();
+  if (!name) throw new HttpError(400, 'name must not be empty');
+  if (name.length > 200) throw new HttpError(400, 'name is too long');
+  return name;
+}
+
+function readClipStart(value: unknown): number {
+  return requireNumber(value, 'start', 0, MAX_CLIP_SECONDS);
+}
+
+function readClipDuration(value: unknown): number {
+  return requireNumber(value, 'duration', 0.05, MAX_CLIP_SECONDS);
+}
+
+function readClipSourceStart(value: unknown): number {
+  return requireNumber(value, 'sourceStart', 0, MAX_CLIP_SECONDS);
+}
+
+function readClipTrack(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 1) {
+    throw new HttpError(400, 'track must be 0 (V1) or 1 (V2)');
+  }
+  return value;
+}
+
+function readClipFit(value: unknown): 'cover' | 'contain' {
+  if (value !== 'cover' && value !== 'contain') {
+    throw new HttpError(400, 'fit must be "cover" or "contain"');
+  }
+  return value;
+}
+
+function readClipVolume(value: unknown): number {
+  return requireNumber(value, 'volume', 0, 2);
+}
+
+function validateClipSrc(src: string): string {
+  if (!MEDIA_SRC_PATTERN.test(src)) {
+    throw new HttpError(400, 'src must reference an uploaded file under media/');
+  }
+  return src;
+}
+
+function readClipPatch(body: Record<string, unknown>): ClipPatchInput {
+  const patch: ClipPatchInput = {};
+  if ('name' in body) patch.name = readClipName(body.name);
+  if ('start' in body) patch.start = readClipStart(body.start);
+  if ('duration' in body) patch.duration = readClipDuration(body.duration);
+  if ('sourceStart' in body) patch.sourceStart = readClipSourceStart(body.sourceStart);
+  if ('track' in body) patch.track = readClipTrack(body.track);
+  if ('fit' in body) patch.fit = readClipFit(body.fit);
+  if ('muted' in body) patch.muted = requireBoolean(body.muted, 'muted');
+  if ('volume' in body) patch.volume = readClipVolume(body.volume);
+  return patch;
+}
+
+function resolveMediaType(
+  filename: string,
+  contentType: string | undefined,
+): { kind: VisualClip['kind']; ext: string; mime: string } {
+  const mime = (contentType ?? '').split(';')[0].trim().toLowerCase();
+  if (mime in VIDEO_MIME_EXTENSIONS) {
+    return { kind: 'video', ext: VIDEO_MIME_EXTENSIONS[mime], mime };
+  }
+  if (mime in IMAGE_MIME_EXTENSIONS) {
+    return { kind: 'image', ext: IMAGE_MIME_EXTENSIONS[mime], mime };
+  }
+  const ext = path.extname(filename).slice(1).toLowerCase();
+  if (ext in VIDEO_EXTENSIONS) {
+    const normalized = ext === 'm4v' ? 'mp4' : ext;
+    return { kind: 'video', ext: normalized, mime: VIDEO_EXTENSIONS[ext] };
+  }
+  if (ext in IMAGE_EXTENSIONS) {
+    const normalized = ext === 'jpeg' ? 'jpg' : ext;
+    return { kind: 'image', ext: normalized, mime: IMAGE_EXTENSIONS[ext] };
+  }
+  throw new HttpError(
+    400,
+    `Unsupported media type${mime ? `: ${mime}` : ''}. Use a video or image file.`,
+  );
+}
+
+async function handleMediaUpload(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  runtime: SpeechRuntime,
+): Promise<void> {
+  if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const rawFilename = url.searchParams.get('filename')?.trim();
+  if (!rawFilename) throw new HttpError(400, 'filename query parameter is required');
+  const displayName = path.basename(rawFilename).slice(0, 200) || 'Untitled media';
+  const mediaType = resolveMediaType(displayName, req.headers['content-type']);
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BYTES) {
+    throw new HttpError(413, 'Media file is too large');
+  }
+
+  const mediaDir = path.join(runtime.publicDir, 'media');
+  await mkdir(mediaDir, { recursive: true });
+  const base =
+    path
+      .basename(rawFilename)
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^[-.]+|[-.]+$/g, '')
+      .slice(0, 80) || 'media';
+  const storedName = `${randomUUID().slice(0, 8)}-${base}.${mediaType.ext}`;
+  const target = path.join(mediaDir, storedName);
+  const handle = await open(target, 'w');
+  let size = 0;
+  try {
+    for await (const chunk of req) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      size += buffer.length;
+      if (size > MAX_UPLOAD_BYTES) throw new HttpError(413, 'Media file is too large');
+      await handle.write(buffer);
+    }
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(target, { force: true });
+    throw error;
+  }
+  await handle.close();
+  if (size === 0) {
+    await rm(target, { force: true });
+    throw new HttpError(400, 'Media file is empty');
+  }
+  sendJson(res, 201, {
+    media: {
+      name: displayName,
+      src: `media/${storedName}`,
+      kind: mediaType.kind,
+      size,
+    },
+  });
+}
 
 type Middleware = (
   req: IncomingMessage,
@@ -86,6 +283,12 @@ async function handleRequest(
   if (parts.length === 2 && parts[1] === 'config') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, configView(runtime));
+    return;
+  }
+
+  // POST /api/media?filename=... (raw binary body)
+  if (parts.length === 2 && parts[1] === 'media') {
+    await handleMediaUpload(req, res, url, runtime);
     return;
   }
 
@@ -212,6 +415,75 @@ async function handleRequest(
       sendJson(res, 200, projectView(await runtime.store.read(), runtime));
       return;
     }
+  }
+
+  // /api/clips
+  if (parts.length === 2 && parts[1] === 'clips') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readJsonBody(req);
+    const kind = requireString(body.kind, 'kind');
+    if (kind !== 'video' && kind !== 'image') {
+      throw new HttpError(400, 'kind must be "video" or "image"');
+    }
+    const name = readClipName(body.name);
+    const src = validateClipSrc(requireString(body.src, 'src').trim());
+    const start = body.start === undefined ? 0 : readClipStart(body.start);
+    const duration = readClipDuration(body.duration);
+    const sourceStart = body.sourceStart === undefined ? 0 : readClipSourceStart(body.sourceStart);
+    const track = body.track === undefined ? 0 : readClipTrack(body.track);
+    const fit = body.fit === undefined ? 'cover' : readClipFit(body.fit);
+    const muted = body.muted === undefined ? true : requireBoolean(body.muted, 'muted');
+    const volume = body.volume === undefined ? 1 : readClipVolume(body.volume);
+
+    const clip = await runtime.store.update((project) => {
+      let id: string;
+      do {
+        id = `clip-${randomUUID().slice(0, 8)}`;
+      } while (project.clips.some((item) => item.id === id));
+      const created: VisualClip = {
+        id,
+        kind,
+        name,
+        src,
+        start,
+        duration,
+        sourceStart,
+        track,
+        fit,
+        muted,
+        volume,
+      };
+      project.clips.push(created);
+      return created;
+    });
+    sendJson(res, 201, { ...projectView(await runtime.store.read(), runtime), clip });
+    return;
+  }
+
+  // /api/clips/:id
+  if (parts.length === 3 && parts[1] === 'clips') {
+    const id = decodeURIComponent(parts[2]);
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const patch = readClipPatch(body);
+      await runtime.store.update((project) => {
+        const clip = project.clips.find((item) => item.id === id);
+        if (!clip) throw new HttpError(404, `Unknown clip id: ${id}`);
+        Object.assign(clip, patch);
+      });
+      sendJson(res, 200, projectView(await runtime.store.read(), runtime));
+      return;
+    }
+    if (method === 'DELETE') {
+      await runtime.store.update((project) => {
+        const index = project.clips.findIndex((item) => item.id === id);
+        if (index === -1) throw new HttpError(404, `Unknown clip id: ${id}`);
+        project.clips.splice(index, 1);
+      });
+      sendJson(res, 200, projectView(await runtime.store.read(), runtime));
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
   }
 
   // POST /api/speech

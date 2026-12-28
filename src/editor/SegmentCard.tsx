@@ -11,6 +11,8 @@ export type SegmentCardProps = {
   dirty: boolean;
   generating: boolean;
   locked: boolean;
+  selected: boolean;
+  onSelect: () => void;
   onTextChange: (id: string, text: string) => void;
   onTextBlur: (id: string) => void;
   onVoiceChange: (id: string, voiceId: string) => void;
@@ -34,6 +36,8 @@ export const SegmentCard: FC<SegmentCardProps> = ({
   dirty,
   generating,
   locked,
+  selected,
+  onSelect,
   onTextChange,
   onTextBlur,
   onVoiceChange,
@@ -62,7 +66,11 @@ export const SegmentCard: FC<SegmentCardProps> = ({
   };
 
   return (
-    <article className={`segment-card${dirty ? ' is-dirty' : ''}${generating ? ' is-generating' : ''}`}>
+    <article
+      data-segment-id={segment.id}
+      className={`segment-card${dirty ? ' is-dirty' : ''}${generating ? ' is-generating' : ''}${selected ? ' is-selected' : ''}`}
+      onPointerDown={onSelect}
+    >
       <header className="segment-head">
         <div className="segment-ident">
           <span className="segment-number">{String(index + 1).padStart(2, '0')}</span>
@@ -121,6 +129,7 @@ export const SegmentCard: FC<SegmentCardProps> = ({
         placeholder="Write the next beat of the essay…"
         aria-label={`Segment ${index + 1} text`}
         disabled={locked}
+        onFocus={onSelect}
         onChange={(event) => onTextChange(segment.id, event.target.value)}
         onBlur={() => onTextBlur(segment.id)}
       />

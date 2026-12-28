@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -58,7 +58,7 @@ async function startApi(project: Project = sampleProject()) {
     return { status: response.status, body: (await response.json()) as T };
   }
 
-  return { call, runtime, provider };
+  return { call, runtime, provider, base };
 }
 
 type ProjectResponse = { project: Project; dirtyIds: string[] };
@@ -161,6 +161,90 @@ describe('API middleware', () => {
     expect(updated.status).toBe(200);
     expect(updated.body.project.title).toBe('A Better Title');
     expect(updated.body.project.fps).toBe(24);
+  });
+
+  it('uploads media and manages visual clips on the timeline', async () => {
+    const { call, base, runtime } = await startApi();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploadResponse = await fetch(`${base}/api/media?filename=still.png`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: pngBytes,
+    });
+    expect(uploadResponse.status).toBe(201);
+    const uploadBody = (await uploadResponse.json()) as {
+      media: { name: string; src: string; kind: string; size: number };
+    };
+    expect(uploadBody.media).toMatchObject({
+      name: 'still.png',
+      kind: 'image',
+      size: pngBytes.length,
+    });
+    expect(uploadBody.media.src).toMatch(/^media\/.*\.png$/);
+    const stored = await readFile(path.join(runtime.publicDir, uploadBody.media.src));
+    expect(stored.equals(Buffer.from(pngBytes))).toBe(true);
+
+    const added = await call<ProjectResponse & { clip: { id: string } }>('/api/clips', {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: 'image',
+        name: 'Opening still',
+        src: uploadBody.media.src,
+        start: 1.5,
+        duration: 4,
+      }),
+    });
+    expect(added.status).toBe(201);
+    const clipId = added.body.clip.id;
+    expect(added.body.project.clips).toHaveLength(1);
+    expect(added.body.project.clips[0]).toMatchObject({
+      id: clipId,
+      kind: 'image',
+      name: 'Opening still',
+      start: 1.5,
+      duration: 4,
+      track: 0,
+      fit: 'cover',
+      muted: true,
+      volume: 1,
+    });
+
+    const patched = await call<ProjectResponse>(`/api/clips/${clipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ start: 2, duration: 3.5, track: 1, fit: 'contain', sourceStart: 0.5 }),
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.body.project.clips[0]).toMatchObject({
+      start: 2,
+      duration: 3.5,
+      track: 1,
+      fit: 'contain',
+      sourceStart: 0.5,
+    });
+
+    const rejected = await call<{ error: string }>('/api/clips', {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'image', name: 'Bad', src: '../etc/passwd', duration: 2 }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.error).toMatch(/uploaded file/);
+
+    const badTrack = await call<{ error: string }>(`/api/clips/${clipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ track: 3 }),
+    });
+    expect(badTrack.status).toBe(400);
+
+    const unsupported = await fetch(`${base}/api/media?filename=notes.txt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'not media',
+    });
+    expect(unsupported.status).toBe(400);
+
+    const deleted = await call<ProjectResponse>(`/api/clips/${clipId}`, { method: 'DELETE' });
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.project.clips).toEqual([]);
   });
 
   it('returns clear errors for bad input and unknown routes', async () => {

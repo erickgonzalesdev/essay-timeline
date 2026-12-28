@@ -1,54 +1,74 @@
-import type { FC } from 'react';
-import { AbsoluteFill, Audio, Sequence, staticFile } from 'remotion';
-import { audibleSegments, buildTimeline } from '../shared/timeline';
-import type { Project } from '../shared/types';
-import { VisualSlot } from './VisualSlot';
+import type { CSSProperties, FC } from 'react';
+import { AbsoluteFill, Audio, Img, OffthreadVideo, Sequence, staticFile } from 'remotion';
+import { audibleSegments, buildTimeline, sortedTimelineClips } from '../shared/timeline';
+import type { Project, VisualClip } from '../shared/types';
 
 export type EssayVideoProps = {
   project: Project;
 };
 
+const clipStyle = (clip: VisualClip): CSSProperties => ({
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  objectFit: clip.fit,
+  backgroundColor: '#000',
+});
+
+const VisualClipLayer: FC<{ clip: VisualClip; fps: number }> = ({ clip, fps }) => {
+  if (clip.kind === 'image') {
+    return <Img src={staticFile(clip.src)} style={clipStyle(clip)} />;
+  }
+
+  const trimBefore = Math.round((clip.sourceStart ?? 0) * fps);
+  const muted = clip.muted !== false;
+  return (
+    <OffthreadVideo
+      src={staticFile(clip.src)}
+      muted={muted}
+      volume={muted ? 0 : (clip.volume ?? 1)}
+      trimBefore={trimBefore > 0 ? trimBefore : undefined}
+      style={clipStyle(clip)}
+    />
+  );
+};
+
 /**
- * One <Sequence> per generated segment, in order. Each sequence lasts exactly
- * as long as the segment's speech audio (duration × fps), and starts at the
- * cumulative frame offset of all preceding segments.
+ * Timeline composition:
+ *  - Visual footage/images are independent clips placed at absolute timeline
+ *    positions; V1 renders first and V2 overlays on top.
+ *  - Generated narration is sequential, driven by each segment's audio
+ *    duration, and layered as <Audio> at the cumulative start frames.
  */
 export const EssayVideo: FC<EssayVideoProps> = ({ project }) => {
   const timeline = buildTimeline(project);
   const segments = audibleSegments(timeline);
-
-  if (segments.length === 0) {
-    return (
-      <AbsoluteFill
-        style={{
-          backgroundColor: '#0d1014',
-          color: '#8f9aa8',
-          alignItems: 'center',
-          justifyContent: 'center',
-          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-          fontSize: 32,
-        }}
-      >
-        Generate speech for at least one segment to populate the timeline.
-      </AbsoluteFill>
-    );
-  }
+  const clips = sortedTimelineClips(timeline);
 
   return (
-    <AbsoluteFill style={{ backgroundColor: '#05070a' }}>
+    <AbsoluteFill style={{ backgroundColor: '#000' }}>
+      {clips.map((entry) => (
+        <Sequence
+          key={entry.clip.id}
+          name={`${entry.clip.track === 1 ? 'V2' : 'V1'} · ${entry.clip.name}`}
+          from={entry.startFrame}
+          durationInFrames={entry.durationInFrames}
+        >
+          <VisualClipLayer clip={entry.clip} fps={timeline.fps} />
+        </Sequence>
+      ))}
+
       {segments.map((entry) => (
         <Sequence
           key={entry.segment.id}
-          name={`Segment ${entry.index + 1} · ${entry.segment.id}`}
+          name={`Narration ${entry.index + 1} · ${entry.segment.id}`}
           from={entry.startFrame}
           durationInFrames={entry.durationInFrames}
         >
           {entry.segment.audioPath ? (
             <Audio src={staticFile(entry.segment.audioPath)} />
           ) : null}
-
-          {/* Visuals live inside the segment's speech sequence so they stay in sync with the audio. */}
-          <VisualSlot segment={entry.segment} index={entry.index} />
         </Sequence>
       ))}
     </AbsoluteFill>

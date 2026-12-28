@@ -1,4 +1,4 @@
-import type { Project, Segment } from './types';
+import type { Project, Segment, VisualClip } from './types';
 
 export type TimelineSegment = {
   segment: Segment;
@@ -11,11 +11,22 @@ export type TimelineSegment = {
   endSeconds: number;
 };
 
+export type TimelineClip = {
+  clip: VisualClip;
+  index: number;
+  startFrame: number;
+  endFrame: number; // exclusive
+  durationInFrames: number;
+  startSeconds: number;
+  endSeconds: number;
+};
+
 export type Timeline = {
   fps: number;
   totalFrames: number;
   totalSeconds: number;
   segments: TimelineSegment[];
+  clips: TimelineClip[];
 };
 
 function hasUsableAudio(segment: Segment): boolean {
@@ -29,12 +40,14 @@ function hasUsableAudio(segment: Segment): boolean {
 }
 
 /**
- * Speech durations drive the timeline.
+ * Speech durations drive the narration track; visual clips sit on absolute
+ * seconds independently. Start/end frames are derived from cumulative seconds
+ * so per-segment rounding never accumulates drift: each boundary is rounded
+ * once. Segments without generated audio take zero frames and do not advance
+ * the cursor; downstream narration therefore shifts automatically whenever a
+ * duration changes.
  *
- * Start/end frames are derived from cumulative seconds so per-segment rounding
- * never accumulates drift: each boundary is rounded once. Segments without
- * generated audio take zero frames and do not advance the cursor; downstream
- * segments therefore shift automatically whenever a duration changes.
+ * The overall composition is as long as the longest of narration or visuals.
  */
 export function buildTimeline(project: Project): Timeline {
   const fps = project.fps > 0 ? project.fps : 30;
@@ -74,14 +87,50 @@ export function buildTimeline(project: Project): Timeline {
     };
   });
 
+  let maxEndSeconds = cursorSeconds;
+  const clips = (project.clips ?? []).map((clip, index): TimelineClip => {
+    const startSeconds = Number.isFinite(clip.start) && clip.start > 0 ? clip.start : 0;
+    const durationSeconds =
+      Number.isFinite(clip.duration) && clip.duration > 0 ? clip.duration : 0;
+    const endSeconds = startSeconds + durationSeconds;
+    const startFrame = Math.max(0, Math.round(startSeconds * fps));
+    const endFrame =
+      durationSeconds > 0
+        ? Math.max(startFrame + 1, Math.round(endSeconds * fps))
+        : startFrame;
+
+    if (endSeconds > maxEndSeconds) maxEndSeconds = endSeconds;
+
+    return {
+      clip,
+      index,
+      startFrame,
+      endFrame,
+      durationInFrames: endFrame - startFrame,
+      startSeconds,
+      endSeconds,
+    };
+  });
+
   return {
     fps,
-    totalFrames: Math.max(1, Math.round(cursorSeconds * fps)),
-    totalSeconds: cursorSeconds,
+    totalFrames: Math.max(1, Math.round(maxEndSeconds * fps)),
+    totalSeconds: maxEndSeconds,
     segments,
+    clips,
   };
 }
 
 export function audibleSegments(timeline: Timeline): TimelineSegment[] {
   return timeline.segments.filter((entry) => entry.hasAudio && entry.durationInFrames > 0);
+}
+
+/** Render order for the composition: base track first, then overlays. */
+export function sortedTimelineClips(timeline: Timeline): TimelineClip[] {
+  return [...timeline.clips].sort(
+    (a, b) =>
+      a.clip.track - b.clip.track ||
+      a.startSeconds - b.startSeconds ||
+      a.index - b.index,
+  );
 }
