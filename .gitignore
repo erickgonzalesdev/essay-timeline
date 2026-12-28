@@ -6,3 +6,5 @@ out
 .vite
 .direnv
 result
+__pycache__/
+*.pyc

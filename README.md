@@ -33,8 +33,10 @@ Other commands:
 pnpm tts          # generate speech for all dirty segments from the CLI
 pnpm tts --force  # re-synthesize everything (ignores cache)
 pnpm render       # generate dirty speech, then render out/essay.mp4
+pnpm api          # standalone JSON+TTS API server (no Vite UI), default 127.0.0.1:5173
 pnpm check        # TypeScript check
 pnpm test         # Vitest unit + API integration tests
+pnpm test:blender # Blender add-on unit tests (needs Python 3.10+, stdlib only)
 pnpm build        # typecheck + Vite production build
 ```
 
@@ -98,6 +100,9 @@ clips, so you can add B-roll or images before or after the spoken essay.
 data/project.json        single source of truth (Project/Segment/VisualClip model)
 public/audio/            cached generated audio files (content-addressed)
 public/media/            uploaded footage/images referenced by visual clips
+blender/
+  essay_timeline.py      optional Blender VSE add-on (script panel + timeline sync)
+  tests/                 pure planning/ripple + fake-Blender 4.5/5.1 VSE tests
 server/
   project-store.ts       JSON read + serialized, atomic writes
   audio-cache.ts         hash(text, voiceId, provider), dirty detection
@@ -124,6 +129,7 @@ src/editor/
   Inspector.tsx          selected clip/segment properties and actions
   media.ts               browser-side video duration probing for new uploads
   api.ts / types.ts / styles.css
+scripts/api-server.ts    standalone HTTP server for the same API (Blender/headless use)
 scripts/generate.ts      CLI speech generation (used by pnpm tts/render)
 tests/                   Vitest: timeline, durations, cache, service, API
 ```
@@ -198,6 +204,51 @@ first, V2 overlays render on top, and generated narration is layered as `<Audio>
 sequences at cumulative speech start frames. Because clips reference files under
 `public/`, `pnpm render` includes the edited visuals and narration directly.
 No AI image/video generation is involved anywhere.
+
+## Optional Blender VSE add-on
+
+The repo also includes an optional Blender Video Sequence Editor add-on
+(`blender/essay_timeline.py`, Blender 4.5+ / 5.x) for people who want a
+full NLE for B-roll while keeping the essay script, cached TTS, and
+duration-driven narration timing as the source of truth. Blender is not
+required for the browser editor or Remotion render.
+
+1. Start the API server (the Vite dev server already includes it, or run the
+   standalone server):
+
+   ```sh
+   pnpm dev                         # UI + API on http://127.0.0.1:5173
+   # or, without the browser editor:
+   API_PORT=5173 pnpm api          # standalone API server
+   ```
+
+2. In Blender: **Edit → Preferences → Add-ons → Install from Disk…**, pick
+   `blender/essay_timeline.py`, and enable **Essay Timeline**.
+3. In the Video Sequencer, open the sidebar (**N**) and choose the **Essay**
+   tab. Set **Project Root** to this repo checkout (the folder containing
+   `data/project.json` and `public/`; the API server must serve the same
+   project). **API URL** defaults to `http://127.0.0.1:5173`; change it if you
+   set `API_PORT`/`PORT`.
+4. Click **Refresh** to load segments. Select a segment to edit its text, then
+   **Save & Generate** to regenerate only that segment's speech and update its
+   timing. **Generate Dirty Speech** regenerates all dirty segments. Add,
+   delete, and reorder segments from the panel as well.
+5. **Sync Timeline** inserts/updates managed narration strips on locked
+   **channel 32**, sets each strip's duration from the measured audio, and
+   ripples visual strips on other channels when downstream narration timing
+   changes. Clicking a narration strip selects its segment (click Refresh to
+   reload the panel if the script text is edited in the browser).
+
+Narration strips are tagged and locked; add your own footage, images, and
+graphics on other channels. On NixOS, `nix shell nixpkgs#blender` gives you a
+Blender build to try the add-on with.
+
+Speech files come from the same cached TTS API
+used by the web editor (`data/project.json` + `public/audio/`). The add-on does
+not require external Python packages. Its pure planning/ripple logic and both
+Blender 4.5 (strips) and Blender 5.x (strips/sequences) APIs are covered by
+`pnpm test:blender`; interactive Blender smoke testing is still recommended
+before relying on it for a production edit.
 
 ## Design notes / trade-offs
 
