@@ -1,0 +1,28 @@
+{
+  "id": "sample-essay",
+  "title": "The Pace of Attention",
+  "fps": 30,
+  "segments": [
+    {
+      "id": "seg-1",
+      "text": "Every essay has a pulse. Before a single frame is rendered, the words already carry a rhythm.",
+      "audioPath": "audio/8a369044586c581314dcba9879383d11.mp3",
+      "duration": 7.128000000000005,
+      "voiceId": "en-US-AriaNeural"
+    },
+    {
+      "id": "seg-2",
+      "text": "When the script changes, only that paragraph needs a new voice. Everything after it simply moves.",
+      "audioPath": "audio/e1468fce69593f68262a4efa3dd57612.mp3",
+      "duration": 7.392000000000006,
+      "voiceId": "en-US-AriaNeural"
+    },
+    {
+      "id": "seg-3",
+      "text": "The result is a timeline that behaves like an editor: you revise the sentence, and the video follows.",
+      "audioPath": "audio/98d4aab351ad1ea6855c441936455785.mp3",
+      "duration": 6.600000000000005,
+      "voiceId": "en-US-AriaNeural"
+    }
+  ]
+}
